@@ -1,32 +1,107 @@
 name: Build APK
+# Repo root holds only zips (plus this file under .github/workflows):
+#   HorizonLauncher_v*.zip   the code (the newest by version number is used; keep only the latest)
+#   HorizonScene_<name>.zip  one per scene, unpacked on top of the code
+#   HorizonTheme_<name>.zip  one per built-in theme, unpacked on top of the code
+#   HorizonPatch_<code>_<nn>.zip  small fixes for ONE code zip (HorizonPatch_v6_15_01.zip belongs to HorizonLauncher_v6_15.zip), applied last, in order
+# Any other zip in the root (for example a Real Sky theme pack that is only imported on the phone) is ignored.
 on:
   push:
   workflow_dispatch:
+    inputs:
+      allow_missing:
+        description: "Build even when expected scene/theme zips are missing (for test builds only)"
+        type: boolean
+        default: false
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Unpack the newest code zip and every scene zip
+      - name: Assemble the project from the zips
         id: z
+        env:
+          ALLOW_MISSING: ${{ github.event.inputs.allow_missing }}
         run: |
-          # code zip = the newest HorizonLauncher_v*.zip (any other .zip that is not a scene zip also counts, as before)
-          Z=$(ls -1 *.zip 2>/dev/null | grep -v '^HorizonScene_' | sort -V | tail -n 1 || true)
+          set -eo pipefail
+          SUM="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          # ---- 1. the code zip
+          Z=$(ls -1 HorizonLauncher_v*.zip 2>/dev/null | sort -V | tail -n 1 || true)
           if [ -z "$Z" ]; then
-            echo "No code .zip in the repo root yet: upload HorizonLauncher_v*.zip, then this builds."
+            Z=$(ls -1 *.zip 2>/dev/null | grep -v -e '^HorizonScene_' -e '^HorizonTheme_' -e '^HorizonPatch_' | sort -V | tail -n 1 || true)
+            if [ -n "$Z" ]; then echo "::warning::No HorizonLauncher_v*.zip in the repo root; using $Z as the code zip"; fi
+          fi
+          if [ -z "$Z" ]; then
+            echo "No code zip in the repo root yet: upload HorizonLauncher_v*.zip (and the scene and theme zips), then this builds."
             echo "found=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "Code zip: $Z"
-          rm -rf _src && mkdir _src && unzip -q "$Z" -d _src
-          # scene zips (HorizonScene_*.zip) hold only pictures, laid out like the project; they are unpacked on top of the code
-          for S in HorizonScene_*.zip; do
-            if [ -f "$S" ]; then echo "Scene zip: $S"; unzip -q -o "$S" -d _src; fi
-          done
+          T=$(basename "$Z" .zip); T=${T#HorizonLauncher_}
+          rm -rf _src && mkdir _src
+          unzip -q "$Z" -d _src
           P=$(find _src -maxdepth 4 -name settings.gradle | head -n 1)
-          if [ -z "$P" ]; then echo "settings.gradle not found inside $Z"; exit 1; fi
-          D=$(dirname "$P")
-          echo "Project folder: $D"
+          if [ -z "$P" ]; then echo "::error::settings.gradle not found inside $Z"; exit 1; fi
+          D=$(dirname "$P"); PN=$(basename "$D")
+          echo "Project folder: $D   code zip: $Z   code tag: $T"
+          { echo "### Zips used"; echo ""; echo "| kind | zip | MB |"; echo "|---|---|---|"; } >> "$SUM"
+          row() { echo "| $1 | $2 | $(du -m "$2" | cut -f1) |" >> "$SUM"; }
+          row code "$Z"
+          # ---- 2. scene zips and theme zips (pictures only, laid out like the project)
+          lay() {   # refuse a zip whose files are not under the project folder
+            BAD=$(unzip -Z1 "$1" | grep -v '/$' | grep -v "^$PN/" | head -n 3 || true)
+            if [ -n "$BAD" ]; then echo "::error::$1 has files outside $PN/ (for example $BAD)"; exit 1; fi
+          }
+          for S in HorizonScene_*.zip HorizonTheme_*.zip; do
+            [ -f "$S" ] || continue
+            lay "$S"
+            N=$(unzip -Z1 "$S" | grep -v '/$' | while read -r F; do if [ -e "_src/$F" ]; then echo "$F"; fi; done | wc -l)
+            if [ "$N" -gt 0 ]; then echo "::notice::$S replaces $N file(s) that the code zip already had"; fi
+            echo "Unpacking $S"
+            unzip -q -o "$S" -d _src
+            case "$S" in HorizonScene_*) row scene "$S";; *) row theme "$S";; esac
+          done
+          # ---- 3. patch zips for THIS code zip, in order
+          for PZ in $(ls -1 HorizonPatch_*.zip 2>/dev/null | sort -V || true); do
+            case "$PZ" in
+              HorizonPatch_${T}_*) ;;
+              *) echo "::warning::$PZ is for another code zip (this one is $T): ignored. Delete it from the repo."; continue;;
+            esac
+            lay "$PZ"
+            echo "Applying patch $PZ"
+            unzip -q -o "$PZ" -d _src
+            DEL="$D/_delete.txt"
+            if [ -f "$DEL" ]; then
+              while IFS= read -r R; do
+                R=$(printf '%s' "$R" | tr -d '\r')
+                case "$R" in
+                  ''|'#'*) continue;;
+                  /*|*..*) echo "::error::$PZ: bad path in _delete.txt: $R"; exit 1;;
+                esac
+                echo "  delete $R"; rm -rf "$D/$R"
+              done < "$DEL"
+              rm -f "$DEL"
+            fi
+            row patch "$PZ"
+          done
+          # ---- 4. is every zip the code expects in the repo?
+          MISS=""
+          if [ -f "$D/zips_expected.txt" ]; then
+            while IFS= read -r E; do
+              E=$(printf '%s' "$E" | tr -d '\r')
+              case "$E" in ''|'#'*) continue;; esac
+              if [ ! -f "$E" ]; then MISS="$MISS $E"; fi
+            done < "$D/zips_expected.txt"
+          fi
+          if [ -n "$MISS" ]; then
+            { echo ""; echo "**Missing zips:**$MISS"; } >> "$SUM"
+            if [ "$ALLOW_MISSING" = "true" ]; then
+              echo "::warning::Missing zip(s) in the repo root (allowed for this run):$MISS"
+            else
+              echo "::error::Missing zip(s) in the repo root:$MISS"
+              echo "Upload the missing zip(s), or run this workflow by hand with allow_missing ticked for a test build."
+              exit 1
+            fi
+          fi
           echo "found=true" >> "$GITHUB_OUTPUT"
           echo "dir=$D" >> "$GITHUB_OUTPUT"
           echo "VERSION=$(grep -oP "versionName '\K[^']+" "$D/app/build.gradle")" >> "$GITHUB_ENV"
